@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="icon_background">#FF1B2A57</color>
+    <!-- The surface-base token, shown behind the first frame and the system splash. -->
+    <color name="window_background">#FFF8FAFC</color>
+</resources>
