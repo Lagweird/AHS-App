@@ -1,20 +1,14 @@
-*.iml
-.gradle
-/local.properties
-/.idea/caches
-/.idea/libraries
-/.idea/modules.xml
-/.idea/workspace.xml
-/.idea/navEditor.xml
-/.idea/assetWizardSettings.xml
-.DS_Store
-/build
-/captures
-.externalNativeBuild
-.cxx
-local.properties
+node_modules
 
-# Play upload key — never commit
+# Tauri / Rust (gen/android and gen/apple carry their own .gitignore)
+src-tauri/target
+
+# Signing keys: never commit
 keystore.properties
 *.jks
 *.keystore
+*.p12
+*.mobileprovision
+
+.DS_Store
+.claude/
