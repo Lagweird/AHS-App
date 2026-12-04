@@ -6,6 +6,10 @@
 // links are left alone, so Next.js routing is untouched.
 ;(() => {
   if (window.top !== window) return
+  // Portal pages only (tauri://localhost, http(s)://tauri.localhost, the dev
+  // server). Canvas and other https pages are a remote origin that can't call
+  // the app's commands; canvas.js handles Canvas.
+  if (location.protocol === 'https:' && location.hostname !== 'tauri.localhost') return
   const stay = new Set(['blob:', 'data:', 'about:', 'javascript:'])
 
   window.addEventListener('click', (event) => {

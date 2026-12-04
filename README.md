@@ -23,9 +23,11 @@ web/                    git submodule: American-Heritage-Schools/app.americanher
 web.env                 build-time NEXT_PUBLIC_* values (publishable only)
 scripts/web.mjs         sync / dev / build for web/ (installs its deps when the lockfile changes)
 src-tauri/
-  src/lib.rs            window, sign-in hand-off, downloads
+  src/lib.rs            window, sign-in, Canvas sign-in/out, notifications, downloads
   src/links.rs          which URLs stay in the app (unit tested: npm test)
-  src/bridge.js         injected script: sends outside links to the browser
+  src/canvas.rs         Canvas API calls with the window's own Canvas session
+  src/bridge.js         injected on portal pages: sends outside links to the browser
+  src/canvas.js         injected on Canvas pages: AHS theme, AHS bar, outside links
   tauri.conf.json       app id org.americanheritageschool.app, ahsapp:// deep link
   gen/android           generated Android Studio project
   gen/apple             generated Xcode project (after `npx tauri ios init`)
@@ -64,13 +66,27 @@ npx tauri android build --apk --target aarch64 --target armv7     # Android phon
 
 The portal code is not changed for the app; these behaviours live in `src-tauri/`.
 
-- **Microsoft sign-in** opens in the system browser. When the portal starts sign-in,
-  the app swaps Supabase's return address for `ahsapp://auth-callback` (already on
-  Supabase's redirect allowlist), and the browser hands the code back to the portal's
-  own `/auth/callback` page inside the app. During `npm run app` sign-in stays in the
-  window instead, returning to `http://localhost:3000`, which works only if Supabase
-  allows that address (it does if portal developers sign in locally).
-  Family email-code sign-in needs nothing special.
+- **Microsoft sign-in** happens in the app window, so the window keeps the Microsoft
+  session (that is what signs Canvas in, below). When the portal starts sign-in, the
+  app swaps Supabase's return address for `ahsapp://auth-callback` (already on
+  Supabase's redirect allowlist) and catches that return in the window, loading the
+  portal's own `/auth/callback` page. During `npm run app` the return goes to
+  `http://localhost:3000` instead, which works only if Supabase allows that address
+  (it does if portal developers sign in locally). Family email-code sign-in needs
+  nothing special. Signing out of the portal also clears the window's Canvas and
+  Microsoft cookies (shared devices).
+- **Canvas** (`american-heritage.instructure.com`) opens inside the app, restyled with
+  AHS colors and an AHS bar (back to the app, Inbox, Grades). It signs in through
+  Canvas's own "Sign in with School Email" (SAML via the school's Microsoft tenant):
+  the app skips Instructure's login picker to `/login/saml/2355`, and the Microsoft
+  session from the app's sign-in completes it without typing. Canvas's Inbox and
+  grades pages open the portal's own versions (`/app/student/inbox`,
+  `/app/student/grades`), which read Canvas through the app (`canvas_api`) with the
+  window's Canvas session, never the school's admin token.
+  **Never** sign anyone in with Canvas `/login/session_token` minted by an admin
+  token: Canvas signs that session in as the token's owner.
+- **Notifications**: new portal notifications (including Canvas activity from the
+  portal's `canvas-notify` job) show as system notifications while the app runs.
 - **Outside links** (other sites, mail, phone, `target="_blank"`, `window.open`) open
   with the system. The window has no address bar or back button.
 - **Downloads** on desktop save to Downloads and are shown in Finder/Explorer.
@@ -90,3 +106,7 @@ the device.
   on Android or iOS yet.
 - Outside sign-in round trips started by the portal itself (e.g. the media importer's
   authorize link) open in the browser and finish there, not in the app.
+- Notifications reach phones only while the app is open; notifications with the app
+  closed need FCM/APNs push.
+- The in-window `ahsapp://auth-callback` return is used only by release builds
+  (`npm run app` returns to localhost); test a release build before shipping.
