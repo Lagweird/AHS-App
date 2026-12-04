@@ -360,19 +360,17 @@ fn finish_sign_in(app: &AppHandle, path: &str) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-  let mut builder = tauri::Builder::default();
+  let builder = tauri::Builder::default();
 
   // On Windows and Linux a deep link starts a second copy of the app; this
   // passes the link to the running one instead. Must be the first plugin.
   #[cfg(desktop)]
-  {
-    builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-      if let Some(w) = app.get_webview_window(MAIN) {
-        let _ = w.unminimize();
-        let _ = w.set_focus();
-      }
-    }));
-  }
+  let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+    if let Some(w) = app.get_webview_window(MAIN) {
+      let _ = w.unminimize();
+      let _ = w.set_focus();
+    }
+  }));
 
   builder
     .plugin(tauri_plugin_opener::init())

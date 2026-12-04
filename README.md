@@ -47,6 +47,8 @@ store-assets/           source artwork; icons come from play-icon-512.png
 
 ## Sharing test builds
 
+What's still needed before store or public distribution: [DISTRIBUTION.md](DISTRIBUTION.md).
+
 ```sh
 npx tauri build --target universal-apple-darwin --bundles dmg   # Mac (Apple Silicon + Intel)
 npx tauri android build --apk --target aarch64 --target armv7     # Android phones
