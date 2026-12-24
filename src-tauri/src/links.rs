@@ -284,15 +284,20 @@ pub fn navigation(url: &Url, dev_origin: Option<&Url>, microsoft: bool) -> Nav {
 /// `AUTH_CALLBACK`, which Supabase allows; `navigation` turns that return into
 /// the portal's own callback page.
 ///
-/// Returns `None` for any other URL, and during `tauri dev` (the portal's dev
+/// Returns `None` for any other URL, for one already swapped, and during `tauri dev` (the portal's dev
 /// origin, http://localhost:3000, is one Supabase already redirects to).
 pub fn sign_in_handoff(url: &Url, dev_origin: Option<&Url>) -> Option<Url> {
   let host = url.host_str()?;
   if !host.ends_with(".supabase.co") || url.path() != "/auth/v1/authorize" {
     return None;
   }
+  let redirect = url.query_pairs().find(|(k, _)| k == "redirect_to");
+  // Already swapped: loading the handoff asks `navigation` about it again, and
+  // swapping it a second time would loop without ever reaching Microsoft.
+  if redirect.as_ref().is_some_and(|(_, v)| v == AUTH_CALLBACK) {
+    return None;
+  }
   if let Some(dev) = dev_origin {
-    let redirect = url.query_pairs().find(|(k, _)| k == "redirect_to");
     if redirect.and_then(|(_, v)| Url::parse(&v).ok()).is_some_and(|r| r.origin() == dev.origin()) {
       return None;
     }
@@ -367,6 +372,9 @@ mod tests {
     assert!(q.contains(&("code_challenge".into(), "abc".into())));
     assert!(q.contains(&("provider".into(), "azure".into())));
     assert_eq!(q.iter().filter(|(k, _)| k == "redirect_to").count(), 1);
+    // Loading the handoff comes back through `navigation`, which must let it go.
+    assert_eq!(navigation(&handoff, None, false), Nav::Allow);
+    assert_eq!(navigation(&handoff, Some(&u("http://localhost:3000")), false), Nav::Allow);
   }
 
   #[test]

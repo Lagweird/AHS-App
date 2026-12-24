@@ -14,9 +14,8 @@ use reqwest::header::{ACCEPT, COOKIE, HeaderValue, LINK};
 use reqwest::{Method, StatusCode};
 use serde::Serialize;
 use serde_json::Value;
-use tauri::{AppHandle, Manager, State, Url};
+use tauri::{AppHandle, State, Url};
 
-use crate::MAIN;
 use crate::links::{CANVAS_ORIGIN, is_canvas};
 
 const API_PREFIX: &str = "/api/v1/";
@@ -145,7 +144,7 @@ fn error_message(data: &Value, status: StatusCode) -> String {
 /// runtime: reading cookies waits on the UI thread (and deadlocks WebView2 if
 /// called from it).
 async fn window_cookies(app: &AppHandle) -> Result<Vec<(String, String)>, CanvasError> {
-  let Some(window) = app.get_webview_window(MAIN) else { return Ok(vec![]) };
+  let Some(window) = crate::main_webview(app) else { return Ok(vec![]) };
   tauri::async_runtime::spawn_blocking(move || window.cookies_for_url(canvas_origin()))
     .await
     .map_err(|e| CanvasError::Network { message: e.to_string() })?

@@ -5,6 +5,8 @@
 
 mod canvas;
 mod links;
+#[cfg(desktop)]
+mod pane;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +19,17 @@ use tauri_plugin_deep_link::DeepLinkExt;
 use tauri_plugin_opener::OpenerExt;
 
 pub(crate) const MAIN: &str = "main";
+
+/// The portal's own webview. (On desktop the window can also hold the Canvas
+/// pane, and Tauri's `get_webview_window` answers `None` for such windows.)
+#[cfg(desktop)]
+pub(crate) fn main_webview(app: &AppHandle) -> Option<tauri::Webview> {
+  app.get_webview(MAIN)
+}
+#[cfg(mobile)]
+pub(crate) fn main_webview(app: &AppHandle) -> Option<WebviewWindow> {
+  app.get_webview_window(MAIN)
+}
 
 /// Opens a link with the system (browser, mail, phone). Called by bridge.js.
 #[tauri::command]
@@ -32,7 +45,7 @@ fn open_external(app: AppHandle, url: String) -> Result<(), String> {
 /// Always off the calling thread: the webview hooks below run on Android's UI
 /// thread, and the opener plugin waits for that same thread to answer, so a
 /// direct call there freezes the app (an ANR the first time this was tried).
-fn open_with_system(app: &AppHandle, url: &Url) {
+pub(crate) fn open_with_system(app: &AppHandle, url: &Url) {
   let (app, url) = (app.clone(), url.clone());
   tauri::async_runtime::spawn_blocking(move || {
     if let Err(e) = app.opener().open_url(url.as_str(), None::<&str>) {
@@ -49,7 +62,7 @@ async fn notify(app: AppHandle, title: String, body: String) -> Result<(), Strin
   use tauri_plugin_notification::{NotificationExt, PermissionState};
 
   #[cfg(desktop)]
-  if let Some(w) = app.get_webview_window(MAIN) {
+  if let Some(w) = app.get_window(MAIN) {
     let in_front = w.is_focused().unwrap_or(false) && w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(true);
     if in_front {
       return Ok(());
@@ -140,7 +153,20 @@ fn canvas_sign_in(app: AppHandle, back: Option<String>) -> Result<(), String> {
   } else {
     format!("{}/login", links::CANVAS_ORIGIN)
   };
-  navigate_main(&app, Url::parse(&login).map_err(|e| e.to_string())?);
+  let login = Url::parse(&login).map_err(|e| e.to_string())?;
+  // Desktop: sign in inside the Canvas pane, with the sidebar still there.
+  #[cfg(desktop)]
+  {
+    route_portal(&app, "/app/canvas");
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+      if let Err(e) = pane::load(&app, login).await {
+        log::warn!("canvas sign-in: {e}");
+      }
+    });
+  }
+  #[cfg(mobile)]
+  navigate_main(&app, login);
   Ok(())
 }
 
@@ -164,7 +190,9 @@ fn take_after_sign_in(url: &Url) -> Option<String> {
 async fn canvas_sign_out(app: AppHandle) -> Result<(), String> {
   set_microsoft(&app, false);
   *AFTER_CANVAS_SIGN_IN.lock().unwrap() = None;
-  let Some(window) = app.get_webview_window(MAIN) else { return Ok(()) };
+  #[cfg(desktop)]
+  pane::close(&app);
+  let Some(window) = main_webview(&app) else { return Ok(()) };
   // Off the async runtime: reading cookies waits on the UI thread (and
   // deadlocks WebView2 if called from it).
   tauri::async_runtime::spawn_blocking(move || {
@@ -196,7 +224,7 @@ fn dev_origin(app: &AppHandle) -> Option<Url> {
 fn navigate_main(app: &AppHandle, url: Url) {
   let app = app.clone();
   tauri::async_runtime::spawn(async move {
-    if let Some(w) = app.get_webview_window(MAIN) {
+    if let Some(w) = main_webview(&app) {
       let _ = w.navigate(url);
     }
   });
@@ -216,72 +244,163 @@ fn show_portal(app: &AppHandle, path: &str, dev: Option<&Url>) {
   }
 }
 
+/// Shows portal page `path` without reloading the portal: its own router goes
+/// there (ShellBridge in the portal's layout). Falls back to loading the page
+/// when the portal isn't what the window shows, or predates ShellBridge.
+#[cfg(desktop)]
+pub(crate) fn route_portal(app: &AppHandle, path: &str) {
+  let dev = dev_origin(app);
+  let Some(url) = links::portal_url(path, dev.as_ref()) else {
+    log::warn!("not a portal path: {path}");
+    return;
+  };
+  let (app, path) = (app.clone(), path.to_string());
+  // Off the calling thread: reading the page's address waits on the UI thread.
+  tauri::async_runtime::spawn_blocking(move || {
+    let Some(main) = main_webview(&app) else { return };
+    let showing_portal = main.url().is_ok_and(|u| links::is_portal(&u, dev.as_ref()));
+    let quoted = serde_json::to_string(&path).expect("a string");
+    let routed = showing_portal
+      && main
+        .eval(format!(
+          "window.__AHS_SHELL_BRIDGE__ ? window.dispatchEvent(new CustomEvent('ahs:navigate',{{detail:{quoted}}})) : location.assign({quoted})"
+        ))
+        .is_ok();
+    if !routed {
+      let _ = main.navigate(url);
+    }
+  });
+}
+
 /// The init script for Canvas pages, with its host and the seal filled in.
-fn canvas_script() -> String {
+/// `in_pane`: beside the portal's sidebar, so without the bar back to the app.
+pub(crate) fn canvas_script(in_pane: bool) -> String {
   use base64::Engine;
   let seal = base64::engine::general_purpose::STANDARD.encode(include_bytes!("patriot-96.png"));
-  include_str!("canvas.js").replace("__CANVAS_HOST__", links::CANVAS_HOST).replace("__PATRIOT_PNG__", &seal)
+  include_str!("canvas.js").replace("__CANVAS_HOST__", links::CANVAS_HOST).replace("__PATRIOT_PNG__", &seal).replace("__IN_PANE__", if in_pane { "true" } else { "false" })
+}
+
+/// Where `label`'s webview goes for a portal page.
+fn send_to_portal(app: &AppHandle, path: &str, label: &str) {
+  #[cfg(desktop)]
+  if label != MAIN {
+    return route_portal(app, path);
+  }
+  let _ = label;
+  show_portal(app, path, dev_origin(app).as_ref());
+}
+
+/// Loads `url` in the webview that asked.
+fn load_in(app: &AppHandle, url: Url, label: &str) {
+  #[cfg(desktop)]
+  if label != MAIN {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+      if let Err(e) = pane::load(&app, url).await {
+        log::warn!("canvas pane: {e}");
+      }
+    });
+    return;
+  }
+  let _ = label;
+  navigate_main(app, url);
+}
+
+/// On desktop, Canvas pages the portal's webview asks for open in the pane.
+/// The portal path that does that, or `None`.
+#[cfg(desktop)]
+fn pane_page(url: &Url, label: &str) -> Option<String> {
+  if label != MAIN || !links::is_canvas(url) {
+    return None;
+  }
+  let mut to = url.path().to_string();
+  if let Some(q) = url.query() {
+    to = format!("{to}?{q}");
+  }
+  let query: String = url::form_urlencoded::Serializer::new(String::new()).append_pair("to", &to).finish();
+  Some(format!("/app/canvas?{query}"))
+}
+
+/// Decides a navigation in the webview `label`: true lets it load.
+pub(crate) fn allow_navigation(app: &AppHandle, url: &Url, label: &str) -> bool {
+  let dev = dev_origin(app);
+  let dev = dev.as_ref();
+  if let Some(back) = take_after_sign_in(url) {
+    send_to_portal(app, &back, label);
+    return false;
+  }
+  if cfg!(debug_assertions) && !links::is_portal(url, dev) {
+    log::info!("{label} nav {}", links::describe(url));
+  }
+  match links::navigation(url, dev, may_skip_picker(url)) {
+    // The portal never loads inside the Canvas pane.
+    Nav::Allow if label != MAIN && links::is_portal(url, dev) => {
+      log::warn!("blocked the portal in the {label} webview");
+      false
+    }
+    #[cfg(desktop)]
+    Nav::Allow if let Some(path) = pane_page(url, label) => {
+      route_portal(app, &path);
+      false
+    }
+    Nav::Allow => {
+      // `tauri dev` signs in on the dev server's own callback page.
+      if is_oauth_return(url, dev) {
+        set_microsoft(app, true);
+      }
+      true
+    }
+    Nav::OpenWithSystem(target) => {
+      open_with_system(app, &target);
+      false
+    }
+    Nav::Portal(path) => {
+      send_to_portal(app, &path, label);
+      false
+    }
+    Nav::Load(target) => {
+      load_in(app, target, label);
+      false
+    }
+    Nav::Block => {
+      log::warn!("blocked navigation to {}", links::describe(url));
+      false
+    }
+  }
+}
+
+/// New tabs: portal and Canvas pages load in the app window (My Classes opens
+/// Canvas courses in a new tab; Canvas opens some of its own pages that way).
+/// Outside pages (signed file links, invoices, class sessions, Canvas tools)
+/// go to the browser.
+pub(crate) fn open_new_window(app: &AppHandle, url: Url, label: &str) {
+  let dev = dev_origin(app);
+  let dev = dev.as_ref();
+  match links::navigation(&url, dev, may_skip_picker(&url)) {
+    Nav::Portal(path) => send_to_portal(app, &path, label),
+    Nav::OpenWithSystem(target) => open_with_system(app, &target),
+    Nav::Load(target) => load_in(app, target, label),
+    #[cfg(desktop)]
+    Nav::Allow if let Some(path) = pane_page(&url, label) => route_portal(app, &path),
+    Nav::Allow if links::is_portal(&url, dev) => navigate_main(app, url),
+    Nav::Allow if links::stays_in_app(&url, dev) => load_in(app, url, label),
+    Nav::Allow if links::is_system_scheme(&url) => open_with_system(app, &url),
+    Nav::Allow | Nav::Block => {}
+  }
 }
 
 fn build_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
   let dev = dev_origin(app);
 
-  let (nav_app, nav_dev) = (app.clone(), dev.clone());
-  let (popup_app, popup_dev) = (app.clone(), dev.clone());
+  let (nav_app, popup_app) = (app.clone(), app.clone());
   let (load_app, load_dev) = (app.clone(), dev);
 
   let builder = WebviewWindowBuilder::new(app, MAIN, WebviewUrl::App("index.html".into()))
     .initialization_script(include_str!("bridge.js"))
-    .initialization_script(canvas_script())
-    .on_navigation(move |url| {
-      let dev = nav_dev.as_ref();
-      if let Some(back) = take_after_sign_in(url) {
-        show_portal(&nav_app, &back, dev);
-        return false;
-      }
-      if cfg!(debug_assertions) && !links::is_portal(url, dev) {
-        log::info!("nav {}", links::describe(url));
-      }
-      match links::navigation(url, dev, may_skip_picker(url)) {
-        Nav::Allow => {
-          // `tauri dev` signs in on the dev server's own callback page.
-          if is_oauth_return(url, dev) {
-            set_microsoft(&nav_app, true);
-          }
-          true
-        }
-        Nav::OpenWithSystem(target) => {
-          open_with_system(&nav_app, &target);
-          false
-        }
-        Nav::Portal(path) => {
-          show_portal(&nav_app, &path, dev);
-          false
-        }
-        Nav::Load(target) => {
-          navigate_main(&nav_app, target);
-          false
-        }
-        Nav::Block => {
-          log::warn!("blocked navigation to {url}");
-          false
-        }
-      }
-    })
-    // New tabs: portal and Canvas pages load in the app window (My Classes
-    // opens Canvas courses in a new tab; Canvas opens some of its own pages
-    // that way). Outside pages (signed file links, invoices, class sessions,
-    // Canvas tools) go to the browser.
+    .initialization_script(canvas_script(false))
+    .on_navigation(move |url| allow_navigation(&nav_app, url, MAIN))
     .on_new_window(move |url, _features| {
-      let dev = popup_dev.as_ref();
-      match links::navigation(&url, dev, may_skip_picker(&url)) {
-        Nav::Portal(path) => show_portal(&popup_app, &path, dev),
-        Nav::OpenWithSystem(target) => open_with_system(&popup_app, &target),
-        Nav::Load(target) => navigate_main(&popup_app, target),
-        Nav::Allow if links::stays_in_app(&url, dev) => navigate_main(&popup_app, url),
-        Nav::Allow if links::is_system_scheme(&url) => open_with_system(&popup_app, &url),
-        Nav::Allow | Nav::Block => {}
-      }
+      open_new_window(&popup_app, url, MAIN);
       NewWindowResponse::Deny
     })
     // Safety net for script navigations off the app's pages (`location.href = …`).
@@ -292,8 +411,10 @@ fn build_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
       }
     });
 
+  // Tells the portal it can keep Canvas beside its sidebar (pane.rs).
   #[cfg(desktop)]
   let builder = builder
+    .initialization_script("if (window.top === window && (location.protocol !== 'https:' || location.hostname === 'tauri.localhost')) window.__AHS_CANVAS_PANE__ = true")
     .title("American Heritage")
     .inner_size(1200.0, 800.0)
     .min_inner_size(360.0, 600.0)
@@ -305,7 +426,7 @@ fn build_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
 /// Desktop downloads (exports, generated PDFs) save to ~/Downloads with a
 /// unique name, then show in Finder/Explorer, like a browser would.
 #[cfg(desktop)]
-fn on_download(webview: tauri::Webview, event: tauri::webview::DownloadEvent<'_>) -> bool {
+pub(crate) fn on_download(webview: tauri::Webview, event: tauri::webview::DownloadEvent<'_>) -> bool {
   use std::{collections::HashMap, path::PathBuf, sync::Mutex};
   use tauri::webview::DownloadEvent;
 
@@ -341,14 +462,14 @@ fn on_download(webview: tauri::Webview, event: tauri::webview::DownloadEvent<'_>
 fn finish_sign_in(app: &AppHandle, path: &str) {
   let (app, path) = (app.clone(), path.to_string());
   tauri::async_runtime::spawn_blocking(move || {
-    let Some(window) = app.get_webview_window(MAIN) else { return };
+    let Some(window) = main_webview(&app) else { return };
     match window.url().ok().and_then(|current| current.join(&path).ok()) {
       Some(url) => {
         log::info!("finishing sign-in");
         set_microsoft(&app, true);
         let _ = window.navigate(url);
         #[cfg(desktop)]
-        {
+        if let Some(window) = app.get_window(MAIN) {
           let _ = window.unminimize();
           let _ = window.set_focus();
         }
@@ -366,7 +487,7 @@ pub fn run() {
   // passes the link to the running one instead. Must be the first plugin.
   #[cfg(desktop)]
   let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-    if let Some(w) = app.get_webview_window(MAIN) {
+    if let Some(w) = app.get_window(MAIN) {
       let _ = w.unminimize();
       let _ = w.set_focus();
     }
@@ -389,6 +510,14 @@ pub fn run() {
       canvas_sign_out,
       canvas::canvas_status,
       canvas::canvas_api,
+      #[cfg(desktop)]
+      pane::canvas_pane_show,
+      #[cfg(desktop)]
+      pane::canvas_pane_bounds,
+      #[cfg(desktop)]
+      pane::canvas_pane_warm,
+      #[cfg(desktop)]
+      pane::canvas_pane_go,
     ])
     .setup(|app| {
       let handle = app.handle().clone();

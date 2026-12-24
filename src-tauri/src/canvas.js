@@ -15,6 +15,8 @@
 ;(() => {
   if (window.top !== window || location.protocol !== 'https:' || location.hostname !== '__CANVAS_HOST__') return
 
+  // Beside the portal's sidebar (pane.rs): the way home is already on screen.
+  const IN_PANE = __IN_PANE__
   const PATRIOT = 'data:image/png;base64,__PATRIOT_PNG__'
   const portal = (path) => 'ahsapp://portal' + path
 
@@ -87,7 +89,7 @@
   }).map(([k, v]) => `--${k}: ${v} !important;`).join('\n')
 
   const CSS = `
-:root:root { ${vars} --ahs-bar: calc(48px + env(safe-area-inset-top, 0px)); }
+:root:root { ${vars} --ahs-bar: ${IN_PANE ? '0px' : 'calc(48px + env(safe-area-inset-top, 0px))'}; }
 
 /* Type: the app's system stack (Inter where installed). */
 html.ahs-app body, html.ahs-app button, html.ahs-app input, html.ahs-app select, html.ahs-app textarea {
@@ -181,6 +183,7 @@ html.ahs-app a { text-underline-offset: 2px; }
   }
 
   function addBar() {
+    if (IN_PANE) { document.head?.appendChild(style); return }
     if (document.getElementById('ahs-app-bar')) return
     const bar = document.createElement('nav')
     bar.id = 'ahs-app-bar'

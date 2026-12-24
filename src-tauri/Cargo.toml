@@ -34,4 +34,7 @@ tauri-plugin-notification = "2"
 base64 = "0.21"
 
 [target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
+# "unstable" is Tauri's name for several webviews in one window: the Canvas
+# pane beside the portal's sidebar (pane.rs). Phones don't have it.
+tauri = { version = "2.13.0", features = ["unstable"] }
 tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
