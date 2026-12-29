@@ -1,6 +1,0 @@
-<resources>
-    <style name="Theme.AHS" parent="android:Theme.Material.Light.NoActionBar">
-        <item name="android:windowBackground">@color/window_background</item>
-        <item name="android:windowSplashScreenBackground">@color/icon_background</item>
-    </style>
-</resources>

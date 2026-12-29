@@ -1,0 +1,22 @@
+{
+  "name": "ahs-app",
+  "private": true,
+  "version": "0.1.0",
+  "description": "American Heritage Schools app: the portal (web/) in a Tauri shell",
+  "scripts": {
+    "sync": "node scripts/web.mjs sync",
+    "web:dev": "node scripts/web.mjs dev",
+    "web:build": "node scripts/web.mjs build",
+    "app": "tauri dev",
+    "app:build": "tauri build",
+    "android": "tauri android dev",
+    "android:build": "tauri android build",
+    "ios": "tauri ios dev",
+    "ios:build": "tauri ios build",
+    "test": "cargo test --manifest-path src-tauri/Cargo.toml --lib",
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0"
+  }
+}
