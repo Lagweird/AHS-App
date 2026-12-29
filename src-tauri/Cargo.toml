@@ -1,6 +1,6 @@
 [package]
 name = "ahs-app"
-version = "0.1.0"
+version = "0.4.0"
 description = "American Heritage Schools app"
 authors = ["American Heritage School"]
 license = ""
@@ -37,4 +37,5 @@ base64 = "0.21"
 # "unstable" is Tauri's name for several webviews in one window: the Canvas
 # pane beside the portal's sidebar (pane.rs). Phones don't have it.
 tauri = { version = "2.13.0", features = ["unstable"] }
+tokio = { version = "1", default-features = false, features = ["sync", "time"] }
 tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }

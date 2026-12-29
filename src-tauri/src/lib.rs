@@ -7,6 +7,8 @@ mod canvas;
 mod links;
 #[cfg(desktop)]
 mod pane;
+#[cfg(desktop)]
+mod reader;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -191,7 +193,10 @@ async fn canvas_sign_out(app: AppHandle) -> Result<(), String> {
   set_microsoft(&app, false);
   *AFTER_CANVAS_SIGN_IN.lock().unwrap() = None;
   #[cfg(desktop)]
-  pane::close(&app);
+  {
+    pane::close(&app);
+    reader::close(&app);
+  }
   let Some(window) = main_webview(&app) else { return Ok(()) };
   // Off the async runtime: reading cookies waits on the UI thread (and
   // deadlocks WebView2 if called from it).
@@ -518,6 +523,8 @@ pub fn run() {
       pane::canvas_pane_warm,
       #[cfg(desktop)]
       pane::canvas_pane_go,
+      #[cfg(desktop)]
+      reader::canvas_page_grade,
     ])
     .setup(|app| {
       let handle = app.handle().clone();
