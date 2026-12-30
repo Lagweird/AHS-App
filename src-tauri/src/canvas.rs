@@ -235,11 +235,27 @@ pub async fn canvas_api(
     other => return Err(CanvasError::BadRequest { message: format!("method {other}") }),
   };
   let url = api_url(&path, query.as_deref().unwrap_or_default())?;
-  let cookies = window_cookies(&app).await?;
+  let first = send_signed_in(&app, &state.0, method.clone(), url.clone(), body.clone()).await;
+  // The app often starts signed out of Canvas: sign in behind the page, then ask again.
+  #[cfg(desktop)]
+  if matches!(first, Err(CanvasError::CanvasSignedOut { .. })) && crate::pane::sign_in_quietly(&app).await {
+    return send_signed_in(&app, &state.0, method, url, body).await;
+  }
+  first
+}
+
+async fn send_signed_in(
+  app: &AppHandle,
+  client: &reqwest::Client,
+  method: Method,
+  url: Url,
+  body: Option<Value>,
+) -> Result<ApiResponse, CanvasError> {
+  let cookies = window_cookies(app).await?;
   if cookies.is_empty() {
     return Err(CanvasError::CanvasSignedOut { message: "not signed in to Canvas".into() });
   }
-  send(&state.0, &cookies, method, url, body).await
+  send(client, &cookies, method, url, body).await
 }
 
 #[cfg(test)]

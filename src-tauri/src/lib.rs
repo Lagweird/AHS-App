@@ -94,7 +94,7 @@ async fn notify(app: AppHandle, title: String, body: String) -> Result<(), Strin
 // (a marker file, so it survives restarts) to skip Instructure's login picker.
 // ---------------------------------------------------------------------------
 
-static MICROSOFT: AtomicBool = AtomicBool::new(false);
+pub(crate) static MICROSOFT: AtomicBool = AtomicBool::new(false);
 const MICROSOFT_MARKER: &str = "signed-in-with-microsoft";
 
 fn marker_path(app: &AppHandle) -> Option<std::path::PathBuf> {
@@ -123,20 +123,21 @@ fn is_oauth_return(url: &Url, dev: Option<&Url>) -> bool {
 }
 
 /// Whether Canvas's login picker may be skipped to the school-email login
-/// now: at most once a minute. If Canvas still isn't signed in after
+/// now: at most three times a minute. If Canvas still isn't signed in after
 /// Microsoft, the picker shows instead of looping (Microsoft blocks a client
 /// that signs in repeatedly: AADSTS50196).
 fn may_skip_picker(url: &Url) -> bool {
-  static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+  static RECENT: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
   if !MICROSOFT.load(Ordering::SeqCst) || !links::is_canvas_login_picker(url) {
     return MICROSOFT.load(Ordering::SeqCst);
   }
-  let mut last = LAST.lock().unwrap();
-  if last.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
-    log::warn!("Canvas asked to sign in again within a minute; showing its login picker");
+  let mut recent = RECENT.lock().unwrap();
+  recent.retain(|t| t.elapsed() < Duration::from_secs(60));
+  if recent.len() >= 3 {
+    log::warn!("Canvas keeps asking to sign in; showing its login picker");
     return false;
   }
-  *last = Some(Instant::now());
+  recent.push(Instant::now());
   true
 }
 
@@ -162,7 +163,7 @@ fn canvas_sign_in(app: AppHandle, back: Option<String>) -> Result<(), String> {
     route_portal(&app, "/app/canvas");
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-      if let Err(e) = pane::load(&app, login).await {
+      if let Err(e) = pane::sign_in(&app, login).await {
         log::warn!("canvas sign-in: {e}");
       }
     });
@@ -175,7 +176,7 @@ fn canvas_sign_in(app: AppHandle, back: Option<String>) -> Result<(), String> {
 /// The first Canvas page after signing in, if `canvas_sign_in` asked to go
 /// back to the portal afterwards.
 fn take_after_sign_in(url: &Url) -> Option<String> {
-  if !links::is_canvas(url) || url.path().starts_with("/login") {
+  if !links::is_canvas(url) || links::is_canvas_sign_in(url) {
     return None;
   }
   let mut pending = AFTER_CANVAS_SIGN_IN.lock().unwrap();
@@ -197,17 +198,34 @@ async fn canvas_sign_out(app: AppHandle) -> Result<(), String> {
     pane::close(&app);
     reader::close(&app);
   }
-  let Some(window) = main_webview(&app) else { return Ok(()) };
+  let origins = [&[links::CANVAS_ORIGIN], links::CANVAS_SIGN_IN_ORIGINS, links::MICROSOFT_COOKIE_ORIGINS].concat();
+  delete_cookies(&app, origins).await
+}
+
+pub(crate) async fn delete_cookies(app: &AppHandle, origins: Vec<&'static str>) -> Result<(), String> {
+  let Some(window) = main_webview(app) else { return Ok(()) };
   // Off the async runtime: reading cookies waits on the UI thread (and
   // deadlocks WebView2 if called from it).
   tauri::async_runtime::spawn_blocking(move || {
-    let origins = std::iter::once(links::CANVAS_ORIGIN).chain(links::MICROSOFT_COOKIE_ORIGINS.iter().copied());
     for origin in origins {
       let cookies = window.cookies_for_url(Url::parse(origin).expect("static origin")).map_err(|e| e.to_string())?;
       for cookie in cookies {
+        // Apple only deletes a cookie whose domain matches to the letter, and
+        // on the way there the leading dot of ".login.microsoftonline.com" is
+        // dropped. Two dots leave the one that's needed; delete both kinds.
+        #[cfg(target_vendor = "apple")]
+        if let Some(domain) = cookie.domain().map(|d| format!("..{d}")) {
+          let mut dotted = cookie.clone();
+          dotted.set_domain(domain);
+          let _ = window.delete_cookie(dotted);
+        }
         if let Err(e) = window.delete_cookie(cookie) {
           log::warn!("could not delete a cookie for {origin}: {e}");
         }
+      }
+      let left = window.cookies_for_url(Url::parse(origin).expect("static origin")).map_or(0, |c| c.len());
+      if left > 0 {
+        log::warn!("{left} cookies for {origin} are still there after signing out");
       }
     }
     Ok(())
@@ -332,7 +350,10 @@ pub(crate) fn allow_navigation(app: &AppHandle, url: &Url, label: &str) -> bool 
   let dev = dev.as_ref();
   if let Some(back) = take_after_sign_in(url) {
     send_to_portal(app, &back, label);
-    return false;
+    // The pane carries on to Canvas behind the portal page.
+    if label == MAIN {
+      return false;
+    }
   }
   if cfg!(debug_assertions) && !links::is_portal(url, dev) {
     log::info!("{label} nav {}", links::describe(url));

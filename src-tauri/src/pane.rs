@@ -11,6 +11,7 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use tauri::webview::{PageLoadEvent, WebviewBuilder};
@@ -67,6 +68,65 @@ static WANTED: Mutex<Option<Bounds>> = Mutex::new(None);
 /// A page has finished loading, so there is something to show but white.
 static READY: AtomicBool = AtomicBool::new(false);
 static LOADING: AtomicBool = AtomicBool::new(false);
+
+/// Signing in to Canvas is a dozen redirects through Instructure and Microsoft,
+/// and opening another page part way starts it over. So while it runs, the page
+/// asked for waits in `next`, and the pane stays hidden unless it needs the student.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Phase {
+  /// Loading its first page, or on its way through sign-in.
+  SigningIn,
+  /// Stopped at a sign-in page with something to fill in or press.
+  NeedsStudent,
+  SignedIn,
+}
+struct Session {
+  phase: Phase,
+  since: Option<Instant>,
+  /// Canvas has asked for a sign-in, so its next page means it's done.
+  asked: bool,
+  /// Already started over once after Instructure gave up.
+  retried: bool,
+  next: Option<Url>,
+  /// Counts page loads, to notice that a page has been left.
+  loads: u64,
+}
+static SESSION: Mutex<Session> = Mutex::new(Session { phase: Phase::SigningIn, since: None, asked: false, retried: false, next: None, loads: 0 });
+/// A sign-in that has run this long is stuck.
+const STUCK: Duration = Duration::from_secs(60);
+
+impl Session {
+  fn start(&mut self) {
+    (self.phase, self.since) = (Phase::SigningIn, Some(Instant::now()));
+    (self.asked, self.retried) = (false, false);
+  }
+  /// Something is under way that a new page would interrupt.
+  fn busy(&self) -> bool {
+    match self.phase {
+      Phase::SigningIn => self.since.is_some_and(|t| t.elapsed() < STUCK),
+      Phase::NeedsStudent => true,
+      Phase::SignedIn => false,
+    }
+  }
+  /// Follows a navigation. Answers the waiting page, to open in place of `url`.
+  fn navigating(&mut self, url: &Url) -> Option<Url> {
+    if links::is_canvas_sign_in(url) || links::is_canvas_login_picker(url) {
+      if self.phase == Phase::SignedIn {
+        self.start();
+      }
+      self.asked = true;
+    } else if links::is_canvas(url) && self.asked {
+      (self.phase, self.asked) = (Phase::SignedIn, false);
+      return self.next.take().filter(|next| next != url);
+    }
+    None
+  }
+}
+
+/// 'failed' when Instructure's sign-in gave up; otherwise true when a sign-in
+/// page is waiting for someone, not passing through.
+const SIGN_IN_PAGE: &str = "/(^|\\.)login\\.instructure\\.com$/.test(location.hostname) && /request failure|log in again/i.test(document.body?.innerText || '') ? JSON.stringify('failed') : [...document.querySelectorAll('input:not([type=hidden]),button,a[href],[role=button]')].some(e => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden')";
+
 /// One creation at a time (the warm-up and the page can ask together).
 static CREATING: tauri::async_runtime::Mutex<()> = tauri::async_runtime::Mutex::const_new(());
 
@@ -93,6 +153,87 @@ fn announce(app: &AppHandle, loading: bool) {
   }
 }
 
+/// Shows the pane once there's a Canvas page in it, or a sign-in page that
+/// needs the student. Sign-in pages only passing through are blank.
+fn page_loaded(app: &AppHandle, pane: &Webview, url: &Url, started: bool) {
+  let (phase, load) = {
+    let mut s = SESSION.lock().unwrap();
+    if started {
+      s.loads += 1;
+      if links::is_canvas(url) && !links::is_canvas_sign_in(url) {
+        (s.phase, s.asked) = (Phase::SignedIn, false);
+      }
+    }
+    (s.phase, s.loads)
+  };
+  match phase {
+    Phase::SigningIn => {
+      announce(app, true);
+      if !started {
+        watch_sign_in_page(app.clone(), pane.clone(), load);
+      }
+    }
+    Phase::NeedsStudent => announce(app, started),
+    Phase::SignedIn => {
+      announce(app, started);
+      if !started {
+        READY.store(true, Ordering::SeqCst);
+        place(pane);
+      } else if !READY.load(Ordering::SeqCst) {
+        // Its last image can be seconds away; the page is readable before that.
+        let pane = pane.clone();
+        tauri::async_runtime::spawn(async move {
+          tokio::time::sleep(Duration::from_millis(900)).await;
+          if still(load, Phase::SignedIn) {
+            READY.store(true, Ordering::SeqCst);
+            place(&pane);
+          }
+        });
+      }
+    }
+  }
+}
+
+/// Still on page load `load`, in `phase`?
+fn still(load: u64, phase: Phase) -> bool {
+  let s = SESSION.lock().unwrap();
+  s.loads == load && s.phase == phase
+}
+
+fn watch_sign_in_page(app: AppHandle, pane: Webview, load: u64) {
+  tauri::async_runtime::spawn(async move {
+    let from = Instant::now();
+    let mut seen = 0;
+    while seen < 4 && from.elapsed() < Duration::from_secs(15) {
+      tokio::time::sleep(Duration::from_millis(400)).await;
+      if !still(load, Phase::SigningIn) {
+        return;
+      }
+      let page = crate::reader::ask(&pane, SIGN_IN_PAGE.into()).await;
+      // The first sign-in after the app starts fails at Instructure every
+      // time, and the same sign-in works straight after.
+      if page == Some("failed".into()) && crate::MICROSOFT.load(Ordering::SeqCst) {
+        let first = !std::mem::replace(&mut SESSION.lock().unwrap().retried, true);
+        if first {
+          let _ = pane.navigate(Url::parse(links::CANVAS_SCHOOL_LOGIN).expect("static url"));
+          return;
+        }
+      }
+      seen = if page.is_some_and(|p| p != false) { seen + 1 } else { 0 };
+    }
+    {
+      let mut s = SESSION.lock().unwrap();
+      if s.loads != load || s.phase != Phase::SigningIn {
+        return;
+      }
+      s.phase = Phase::NeedsStudent;
+    }
+    READY.store(true, Ordering::SeqCst);
+    announce(&app, false);
+    place(&pane);
+  });
+}
+
 /// The pane, created (hidden) at `start` if there isn't one. True if it was created.
 async fn ensure(app: &AppHandle, start: Url) -> Result<(Webview, bool), String> {
   let _one = CREATING.lock().await;
@@ -100,11 +241,34 @@ async fn ensure(app: &AppHandle, start: Url) -> Result<(Webview, bool), String> 
     return Ok((pane, false));
   }
   READY.store(false, Ordering::SeqCst);
+  SESSION.lock().unwrap().start();
   let window = app.get_window(MAIN).ok_or("no window")?;
   let (nav, popup, load) = (app.clone(), app.clone(), app.clone());
   let builder = WebviewBuilder::new(PANE, WebviewUrl::External(start))
     .initialization_script(crate::canvas_script(true))
-    .on_navigation(move |url| crate::allow_navigation(&nav, url, PANE))
+    .on_navigation(move |url| {
+      let next = {
+        let mut s = SESSION.lock().unwrap();
+        let next = s.navigating(url);
+        if s.phase == Phase::SigningIn {
+          READY.store(false, Ordering::SeqCst);
+        }
+        next
+      };
+      let allowed = crate::allow_navigation(&nav, url, PANE);
+      match next {
+        Some(next) if allowed => {
+          let app = nav.clone();
+          tauri::async_runtime::spawn(async move {
+            if let Some(pane) = app.get_webview(PANE) {
+              let _ = pane.navigate(next);
+            }
+          });
+          false
+        }
+        _ => allowed,
+      }
+    })
     .on_new_window(move |url, _| {
       crate::open_new_window(&popup, url, PANE);
       tauri::webview::NewWindowResponse::Deny
@@ -116,10 +280,7 @@ async fn ensure(app: &AppHandle, start: Url) -> Result<(Webview, bool), String> 
         let _ = pane.eval("history.back()");
         return;
       }
-      if !started && payload.url().scheme() == "https" && !READY.swap(true, Ordering::SeqCst) {
-        place(&pane);
-      }
-      announce(&load, started);
+      page_loaded(&load, &pane, payload.url(), started);
     })
     .on_download(crate::on_download);
   let size = WANTED.lock().unwrap().unwrap_or(Bounds { x: 0.0, y: 0.0, width: 1000.0, height: 700.0, viewport: 700.0 });
@@ -137,9 +298,60 @@ pub async fn load(app: &AppHandle, url: Url) -> Result<(), String> {
   if created { Ok(()) } else { pane.navigate(url).map_err(|e| e.to_string()) }
 }
 
+/// Starts signing in at `login`, unless a sign-in is already on its way.
+pub async fn sign_in(app: &AppHandle, login: Url) -> Result<(), String> {
+  let (pane, created) = ensure(app, login.clone()).await?;
+  {
+    let mut s = SESSION.lock().unwrap();
+    if created || (s.phase == Phase::SigningIn && s.busy()) {
+      return Ok(());
+    }
+    s.start();
+  }
+  READY.store(false, Ordering::SeqCst);
+  pane.navigate(login).map_err(|e| e.to_string())
+}
+
+/// Gets Canvas signed in without showing anything, for a page of ours that
+/// needs it. False when it can't: no Microsoft sign-in to use, or Canvas or
+/// Microsoft wants the student.
+pub async fn sign_in_quietly(app: &AppHandle) -> bool {
+  if !crate::MICROSOFT.load(Ordering::SeqCst) {
+    return false;
+  }
+  // Calls made together share one sign-in; after a failed one, don't keep trying.
+  static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+  static ONE: tauri::async_runtime::Mutex<()> = tauri::async_runtime::Mutex::const_new(());
+  let asked = Instant::now();
+  let _one = ONE.lock().await;
+  if LAST.lock().unwrap().is_some_and(|t| t > asked) {
+    return SESSION.lock().unwrap().phase == Phase::SignedIn;
+  }
+  let running = app.get_webview(PANE).is_some() && SESSION.lock().unwrap().busy();
+  if !running {
+    if LAST.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_secs(30)) {
+      return false;
+    }
+    let login = Url::parse(links::CANVAS_SCHOOL_LOGIN).expect("static url");
+    if let Err(e) = sign_in(app, login).await {
+      log::warn!("canvas sign-in: {e}");
+      return false;
+    }
+  }
+  let from = Instant::now();
+  let mut phase = Phase::SigningIn;
+  while phase == Phase::SigningIn && from.elapsed() < STUCK {
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    phase = SESSION.lock().unwrap().phase;
+  }
+  *LAST.lock().unwrap() = Some(Instant::now());
+  phase == Phase::SignedIn
+}
+
 /// Ends the pane and what it was showing (sign-out).
 pub fn close(app: &AppHandle) {
   *WANTED.lock().unwrap() = None;
+  SESSION.lock().unwrap().next = None;
   READY.store(false, Ordering::SeqCst);
   if let Some(pane) = app.get_webview(PANE)
     && let Err(e) = pane.close()
@@ -162,6 +374,15 @@ pub async fn canvas_pane_show(app: AppHandle, bounds: Bounds, path: Option<Strin
   let start = target.clone().unwrap_or_else(|| canvas_page("/").expect("static path"));
   let (pane, created) = ensure(&app, start).await?;
   if !created && let Some(url) = target {
+    {
+      let mut s = SESSION.lock().unwrap();
+      if s.busy() {
+        s.next = Some(url);
+        drop(s);
+        place(&pane);
+        return Ok(LOADING.load(Ordering::SeqCst));
+      }
+    }
     LOADING.store(true, Ordering::SeqCst);
     pane.navigate(url).map_err(|e| e.to_string())?;
   }
@@ -210,6 +431,32 @@ mod tests {
     for bad in ["//evil.example/x", "https://evil.example/", "courses/1", "", "javascript:alert(1)", "/\\evil.example"] {
       assert!(canvas_page(bad).is_err(), "{bad}");
     }
+  }
+
+  #[test]
+  fn a_page_asked_for_during_sign_in_waits_for_it() {
+    let u = |p: &str| Url::parse(p).unwrap();
+    let mut s = Session { phase: Phase::SigningIn, since: None, asked: false, retried: false, next: None, loads: 0 };
+    s.start();
+    assert_eq!(s.navigating(&canvas_page("/").unwrap()), None);
+    assert!(s.busy());
+    s.next = Some(canvas_page("/courses/5").unwrap());
+    for step in [
+      "https://american-heritage.instructure.com/login",
+      "https://iad.login.instructure.com/discovery/x",
+      "https://sso.canvaslms.com/SAML2/Login?SAMLRequest=x",
+      "https://american-heritage.instructure.com/SAML2/Login?SAMLRequest=x",
+      "https://login.microsoftonline.com/x/saml2",
+      "https://american-heritage.instructure.com/login/oauth2/callback?code=x",
+    ] {
+      assert_eq!(s.navigating(&u(step)), None, "{step}");
+      assert_eq!(s.phase, Phase::SigningIn, "{step}");
+    }
+    assert_eq!(s.navigating(&canvas_page("/").unwrap()), canvas_page("/courses/5").ok());
+    assert_eq!((s.phase, s.busy()), (Phase::SignedIn, false));
+    // Signed out later: Canvas sends its pages back to the login.
+    s.navigating(&canvas_page("/login").unwrap());
+    assert_eq!(s.phase, Phase::SigningIn);
   }
 
   #[test]

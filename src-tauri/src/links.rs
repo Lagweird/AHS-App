@@ -49,6 +49,10 @@ const PORTAL_GRADES: &str = "/app/student/grades";
 /// once-a-minute limit in lib.rs means the picker shows instead of looping.
 pub const CANVAS_SCHOOL_LOGIN: &str = "https://american-heritage.instructure.com/login/saml/2355";
 
+/// Instructure's sign-in services for the school, cleared on sign-out.
+pub const CANVAS_SIGN_IN_ORIGINS: &[&str] =
+  &["https://036e2008-1d05-4247-b501-2feff1a38a77.iad.login.instructure.com", "https://sso.canvaslms.com"];
+
 /// Schemes handed to the operating system. Anything else (file:, custom app
 /// schemes) is never opened from web content.
 const SYSTEM_SCHEMES: &[&str] = &["http", "https", "mailto", "tel", "sms"];
@@ -144,6 +148,12 @@ pub fn is_canvas_login_picker(url: &Url) -> bool {
   url.scheme() == "https"
     && url.host_str().is_some_and(|h| host_is(h, "login.instructure.com"))
     && url.path().starts_with("/discovery")
+}
+
+/// Canvas's own steps of a sign-in. Not a sign that anyone is signed in yet.
+pub fn is_canvas_sign_in(url: &Url) -> bool {
+  let path = url.path().to_ascii_lowercase();
+  is_canvas(url) && ["/login", "/saml2"].iter().any(|p| path == *p || path.starts_with(&format!("{p}/")))
 }
 
 /// Where the bundled portal is served: `tauri://localhost` on macOS and iOS,
@@ -538,6 +548,17 @@ mod tests {
     assert_eq!(navigation(&picker, None, false), Nav::Allow);
     assert_eq!(navigation(&u("https://iad.login.instructure.com/other"), None, true), Nav::Allow);
     assert_eq!(navigation(&u("https://evil.example/discovery/x"), None, true), Nav::Allow);
+  }
+
+  #[test]
+  fn canvas_sign_in_steps() {
+    for step in ["/login", "/login/saml/2355", "/login/oauth2/callback?code=x", "/SAML2/Login?SAMLRequest=x"] {
+      assert!(is_canvas_sign_in(&u(&format!("{CANVAS_ORIGIN}{step}"))), "{step}");
+    }
+    for page in ["/", "/courses/5", "/loginfo"] {
+      assert!(!is_canvas_sign_in(&u(&format!("{CANVAS_ORIGIN}{page}"))), "{page}");
+    }
+    assert!(!is_canvas_sign_in(&u("https://sso.canvaslms.com/login/oauth2/callback")));
   }
 
   #[test]

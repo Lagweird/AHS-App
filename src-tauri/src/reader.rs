@@ -9,7 +9,7 @@
 use std::collections::HashSet;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use tauri::webview::WebviewBuilder;
@@ -89,9 +89,10 @@ fn step(url: &Url) -> Step {
   }
 }
 
-fn read_script(course: u64, period: Option<u64>) -> String {
+/// `since`: when the page was asked for, in milliseconds since 1970.
+fn read_script(course: u64, period: Option<u64>, since: u128) -> String {
   let period = period.map_or("null".to_string(), |p| format!("'{p}'"));
-  include_str!("read-grades.js").replace("__COURSE__", &course.to_string()).replace("__PERIOD__", &period)
+  include_str!("read-grades.js").replace("__COURSE__", &course.to_string()).replace("__PERIOD__", &period).replace("__SINCE__", &since.to_string())
 }
 
 fn sent_away(n: usize) -> Option<bool> {
@@ -108,8 +109,6 @@ fn failed(message: impl ToString) -> CanvasError {
 fn open(app: &AppHandle, n: usize, url: Url) -> Result<Webview, CanvasError> {
   sent_away(n);
   if let Some(reader) = app.get_webview(&label(n)) {
-    // What's there now is the last class; don't read it again.
-    reader.eval("window.__ahsRead = true").map_err(failed)?;
     reader.navigate(url).map_err(failed)?;
     return Ok(reader);
   }
@@ -133,7 +132,7 @@ fn open(app: &AppHandle, n: usize, url: Url) -> Result<Webview, CanvasError> {
 }
 
 /// Runs `js` and waits (briefly: a page being replaced may never answer).
-async fn ask(reader: &Webview, js: String) -> Option<Value> {
+pub(crate) async fn ask(reader: &Webview, js: String) -> Option<Value> {
   let (tx, rx) = oneshot::channel();
   let tx = Mutex::new(Some(tx));
   reader
@@ -147,12 +146,12 @@ async fn ask(reader: &Webview, js: String) -> Option<Value> {
   parse(&raw)
 }
 
-/// The script answers with JSON text, which the webview wraps as a JSON string.
+/// Scripts can answer with JSON text, which the webview wraps as a JSON string.
 fn parse(raw: &str) -> Option<Value> {
   match serde_json::from_str(raw).ok()? {
-    Value::String(inner) => serde_json::from_str(&inner).ok().filter(Value::is_object),
-    v @ Value::Object(_) => Some(v),
-    _ => None,
+    Value::String(inner) => serde_json::from_str(&inner).ok(),
+    Value::Null => None,
+    v => Some(v),
   }
 }
 
@@ -160,10 +159,19 @@ fn parse(raw: &str) -> Option<Value> {
 /// hidden, groups: { id: text }, dropped: [assignment id] }`.
 #[tauri::command]
 pub async fn canvas_page_grade(app: AppHandle, course: u64, period: Option<u64>) -> Result<Value, CanvasError> {
+  let first = read_page(&app, course, period).await;
+  if matches!(first, Err(CanvasError::CanvasSignedOut { .. })) && crate::pane::sign_in_quietly(&app).await {
+    return read_page(&app, course, period).await;
+  }
+  first
+}
+
+async fn read_page(app: &AppHandle, course: u64, period: Option<u64>) -> Result<Value, CanvasError> {
   let _turn = TURNS.acquire().await.map_err(failed)?;
   let slot = Slot::take();
-  let reader = open(&app, slot.0, grades_url(course, period))?;
-  let script = read_script(course, period);
+  let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+  let reader = open(app, slot.0, grades_url(course, period))?;
+  let script = read_script(course, period, since);
   let read = async {
     loop {
       tokio::time::sleep(Duration::from_millis(200)).await;
@@ -181,7 +189,7 @@ pub async fn canvas_page_grade(app: AppHandle, course: u64, period: Option<u64>)
     log::warn!("canvas grades page for class {course} showed no total in {}s", GIVE_UP.as_secs());
     Err(failed("Canvas's grades page took too long"))
   });
-  close_when_idle(&app);
+  close_when_idle(app);
   result
 }
 
@@ -226,8 +234,8 @@ mod tests {
   fn addresses_and_script() {
     assert_eq!(grades_url(5, None).as_str(), "https://american-heritage.instructure.com/courses/5/grades");
     assert_eq!(grades_url(5, Some(0)).as_str(), "https://american-heritage.instructure.com/courses/5/grades?grading_period_id=0");
-    assert!(read_script(5, None).trim_end().ends_with("(5, null)"));
-    assert!(read_script(5, Some(9)).trim_end().ends_with("(5, '9')"));
+    assert!(read_script(5, None, 7).trim_end().ends_with("(5, null, 7)"));
+    assert!(read_script(5, Some(9), 7).trim_end().ends_with("(5, '9', 7)"));
   }
 
   #[test]

@@ -1,7 +1,7 @@
 {
   "name": "ahs-app",
   "private": true,
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "American Heritage Schools app: the portal (web/) in a Tauri shell",
   "scripts": {
     "sync": "node scripts/web.mjs sync",
